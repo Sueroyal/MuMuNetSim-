@@ -1,0 +1,89 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag（例如 v1.6，需与源码标题里的版本一致）'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: 确定版本号
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") { $tag = "${{ inputs.tag }}" } else { $tag = "${{ github.ref_name }}" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw '无法确定 tag' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "版本：$tag"
+
+      - name: 检出（含 clumsy submodule）
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: 校验「源码里的版本」与 tag 一致
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $m = Select-String -Path src/MuMuNetSim.cs -Pattern 'TITLE\s*=\s*"[^"]*?(v[\d.]+)"' | Select-Object -First 1
+          $srcVer = $m.Matches[0].Groups[1].Value
+          if ($srcVer -ne $tag) { throw "版本不一致：源码标题是 $srcVer，tag 是 $tag。先把源码 TITLE/AssemblyVersion 改成 $tag 再打 tag。" }
+          "版本一致：$srcVer"
+
+      - name: 拉取第三方二进制（clumsy/WinDivert + adb）
+        shell: pwsh
+        run: |
+          ./tools/get-clumsy.ps1 -Dest dist/MuMuNetSim/clumsy
+          ./tools/get-adb.ps1
+
+      - name: 构建 目录版 + 单文件版 + zip
+        shell: pwsh
+        run: |
+          ./build.ps1 -Package
+          ./build.ps1 -Single -Package
+
+      - name: 准备发布资产（含稳定别名）
+        id: assets
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $dir  = "dist/MuMuNetSim-$tag.zip"
+          $sgl  = "dist/MuMuNetSim-$tag-single.zip"
+          foreach ($f in @($dir, $sgl)) { if (-not (Test-Path $f)) { throw "缺少资产：$f" } }
+          # 稳定别名：releases/latest/download/<固定名> 永远可下载
+          Copy-Item $dir dist/MuMuNetSim.zip -Force
+          Copy-Item $sgl dist/MuMuNetSim-single.zip -Force
+          $hashes = @()
+          foreach ($f in @($dir, $sgl)) {
+            $hashes += ("- ``{0}``  ({1:N1} MB)  SHA256: ``{2}``" -f (Split-Path $f -Leaf), ((Get-Item $f).Length/1MB), (Get-FileHash $f -Algorithm SHA256).Hash)
+          }
+          $notes = Get-Content docs/release-notes.md -Raw -Encoding UTF8
+          $notes = $notes.Replace('{TAG}', $tag).Replace('{HASHES}', ($hashes -join "`r`n"))
+          [System.IO.File]::WriteAllText("$env:TEMP/notes.md", $notes, (New-Object System.Text.UTF8Encoding($false)))
+          "files=$dir,$sgl,dist/MuMuNetSim.zip,dist/MuMuNetSim-single.zip" >> $env:GITHUB_OUTPUT
+
+      - name: 创建 / 更新 Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $files = "${{ steps.assets.outputs.files }}".Split(',')
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag @files --title "MuMuNetSim $tag" --notes-file "$env:TEMP/notes.md" --verify-tag
+          } else {
+            gh release upload $tag @files --clobber
+            gh release edit $tag --notes-file "$env:TEMP/notes.md"
+          }
+          gh release view $tag --json url,tagName,assets

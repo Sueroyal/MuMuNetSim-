@@ -1,10 +1,10 @@
-# 构建产物 / 本地文件
+﻿# 构建产物 / 本地文件
 dist/
 *.log
 *.user
 *.suo
 .vs/
-docs/
+docs/*.png
 
 # 构建时下载的第三方二进制（用 tools/get-*.ps1 重新拉取）
 third_party/adb/

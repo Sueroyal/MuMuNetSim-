@@ -138,6 +138,37 @@ MuMuNetSim.exe /where
 
 纯 PowerShell 版仍在 `cli/`（offline / loss / pps / flap / lag / recover，含 `-Verify` 自检）。
 
+## 发版流水线（v1.5 / v1.6 起稳定）
+
+**本地一条龙**（当前在用，最可控）：
+
+```powershell
+# 1) 先把源码版本号改成要发的版本（TITLE / AssemblyFileVersion / InformationalVersion）
+#    src\MuMuNetSim.cs 里三处都是 v1.6 / 1.6.0.0 这种
+# 2) 出包
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Package          # 目录版 zip
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Single -Package  # 单文件版 zip
+# 3) 发布（自动建 tag、传带版本号的资产 + 稳定别名、写 Release 说明与 SHA256）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\make-release.ps1 -Tag v1.6
+# 4) 推代码（只推分支，绝不会误删 Release 依赖的 tag）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\push.ps1
+```
+
+**GitHub Actions**（仓库里已配好，两条工作流）：
+
+| 工作流 | 触发 | 干什么 |
+|---|---|---|
+| `.github/workflows/ci.yml` | push main / PR / 手动 | 编译校验（`build.ps1 -SkipClumsy`）+ 文档生成 + 上传 exe 构件 |
+| `.github/workflows/release.yml` | 推 `v*` tag / 手动输入 tag | 拉第三方二进制 → 出目录版+单文件版 → 校验「源码版本 == tag」→ 建 Release（含稳定别名与 SHA256） |
+
+CI 发版用法（二选一）：
+- `git push origin v1.6`（推 tag 触发）；或
+- 在 Actions → release → Run workflow，填 `v1.6`。
+
+两条路径的约定一致：**资产名 = `MuMuNetSim-<tag>.zip` / `MuMuNetSim-<tag>-single.zip`**，
+外加稳定别名 `MuMuNetSim.zip` / `MuMuNetSim-single.zip`，所以 README 里的固定下载链接永远有效。
+`release.yml` 会先比对源码标题里的版本与 tag，不一致直接失败，避免发错版本。
+
 ## 实测记录（Windows 11 26200 / MuMu 12 / Android 12）
 
 | 项目 | 结果 |
@@ -146,7 +177,9 @@ MuMuNetSim.exe /where
 | 丢包 30% | 20 包样本 36% |
 | 延迟量准确性（`/delay /filter "icmp ..." /ms 800`） | 引擎自报每包实际保持 **800~802ms**；模拟器内 ping 从 190ms → **991ms**（+801ms） |
 | 过滤器精确性 | 同一次运行里 ping 1.1.1.1 保持 38~40ms **完全不受影响** |
-| 按实例端口过滤 + 真实流量 | 实例 4 的 curl 流量被引擎抓到：收包 176 / 重发 176，保持 300~301ms；端口变化后自动刷新过滤器 |
+| 按实例端口过滤 + 真实流量 | 实例 4 的 curl 流量被引擎抓到：收包 176 / 重发 176，保持 300~301ms |
+| **套用生效延迟（v1.6）** | 改单元格 → 0.9s 内实例内 iptables 规则已落地（原先是等 2s 轮询） |
+| **新连接纳入延迟（v1.6）** | 引擎自带 300ms 端口跟踪，游戏新开连接 0.3s 内并入过滤器（原 4s 一轮） |
 | 端口隔离 | 实例 4 与实例 5 的过滤器端口集合完全不相交 |
 
 ## 常见问题

@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: 检出（含 clumsy submodule）
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: 显示环境
+        shell: pwsh
+        run: |
+          $PSVersionTable.PSVersion
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /? | Select-Object -First 2
+
+      - name: 编译（只出目录版 exe，不下载第三方二进制）
+        shell: pwsh
+        run: |
+          ./build.ps1 -SkipClumsy
+
+      - name: 校验产物
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist/MuMuNetSim/MuMuNetSim.exe)) { throw '编译产物缺失' }
+          $v = (Get-Item dist/MuMuNetSim/MuMuNetSim.exe).VersionInfo
+          "产物版本：$($v.FileVersion)  产品：$($v.ProductName)"
+
+      - name: 生成使用说明与许可（顺带验证文档模板可渲染）
+        shell: pwsh
+        run: ./build.ps1 -DocsOnly
+
+      - name: 上传编译产物（供人工核验）
+        uses: actions/upload-artifact@v4
+        with:
+          name: MuMuNetSim-exe
+          path: dist/MuMuNetSim/MuMuNetSim.exe
+          if-no-files-found: error

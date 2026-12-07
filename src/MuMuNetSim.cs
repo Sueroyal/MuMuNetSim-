@@ -21,9 +21,9 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("MuMuNetSim")]
 [assembly: System.Reflection.AssemblyProduct("MuMu 弱网 / 断网模拟器")]
 [assembly: System.Reflection.AssemblyDescription("MuMu 模拟器实例 / 局域网手机的弱网、断网、延迟模拟")]
-[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("v1.5")]
+[assembly: System.Reflection.AssemblyVersion("1.6.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("v1.6")]
 
 namespace MuMuNetSim
 {
@@ -45,7 +45,7 @@ namespace MuMuNetSim
     public static class App
     {
         public const string TAG = "mumu-net";
-        public const string TITLE = "MuMu 弱网 / 断网模拟器  v1.5";
+        public const string TITLE = "MuMu 弱网 / 断网模拟器  v1.6";
 
         public static string BaseDir = Path.GetDirectoryName(Application.ExecutablePath);
         public static string IniPath = Path.Combine(BaseDir, "MuMuNetSim.ini");
@@ -439,6 +439,11 @@ namespace MuMuNetSim
         public string Filter = "";
         public string LastError = "";
         public DateTime StartedAt = DateTime.Now;
+        // 端口自动跟踪：新连接一出现（默认 300ms 内）就并入过滤器，避免"套用了但游戏还没感觉"
+        public bool AutoRefresh;
+        public int WatchMs = 300;
+        public int ReopenCount;
+        public DateTime LastReopen = DateTime.MinValue;
 
         class Pkt { public byte[] Data; public byte[] Addr; public long Due; public long RecvAt; }
         class Ctx
@@ -449,6 +454,7 @@ namespace MuMuNetSim
             public readonly SortedDictionary<long, Queue<Pkt>> Q = new SortedDictionary<long, Queue<Pkt>>();
             public readonly object Lock = new object();
             public volatile bool RecvDone;
+            public volatile bool Closed;
         }
 
         readonly List<Ctx> _ctxs = new List<Ctx>();
@@ -462,14 +468,27 @@ namespace MuMuNetSim
         {
             err = "";
             Filter = filter;
+            if (!StartHandles(out err)) return false;
+            if (AutoRefresh)
+            {
+                var wt = new Thread(WatchLoop);
+                wt.IsBackground = true;
+                wt.Start();
+            }
+            return true;
+        }
+
+        bool StartHandles(out string err)
+        {
+            err = "";
             var list = new List<string>();
-            if (Up) list.Add(filter + " and outbound");
-            if (Down) list.Add(filter + " and inbound");
+            if (Up) list.Add(Filter + " and outbound");
+            if (Down) list.Add(Filter + " and inbound");
             foreach (var f in list)
             {
                 string e;
                 var h = WinDivertNative.Open(f, out e);
-                if (h == IntPtr.Zero) { err = e; Stop(); return false; }
+                if (h == IntPtr.Zero) { err = e; return false; }
                 var ctx = new Ctx();
                 ctx.H = h;
                 _ctxs.Add(ctx);
@@ -481,6 +500,84 @@ namespace MuMuNetSim
                 ctx.SendThread.Start();
             }
             return true;
+        }
+
+        // 从过滤器里抠出端口集合（用于判断"是否出现了新端口"）
+        public static HashSet<int> PortsOf(string filter)
+        {
+            var set = new HashSet<int>();
+            if (string.IsNullOrEmpty(filter)) return set;
+            foreach (Match m in Regex.Matches(filter, @"\.(?:Src|Dst)Port\s*==\s*(\d+)"))
+            {
+                int p;
+                if (int.TryParse(m.Groups[1].Value, out p)) set.Add(p);
+            }
+            return set;
+        }
+
+        void WatchLoop()
+        {
+            while (!Stopping)
+            {
+                Thread.Sleep(WatchMs);
+                if (Stopping) break;
+                try
+                {
+                    if (Instance < 0) continue;
+                    int cnt;
+                    var f = Engine.BuildPortFilter(Instance, out cnt);
+                    if (string.IsNullOrEmpty(f) || f == Filter) continue;
+                    var now = PortsOf(f);
+                    var old = PortsOf(Filter);
+                    bool hasNew = false;
+                    foreach (var p in now) if (!old.Contains(p)) { hasNew = true; break; }
+                    if (!hasNew) continue;
+                    Reopen(f);
+                }
+                catch { }
+            }
+        }
+
+        // 新端口出现：把队列里的包先发完，再换句柄，尽量不丢包
+        void Reopen(string filter)
+        {
+            foreach (var c in _ctxs) { c.Closed = true; WinDivertNative.Shutdown(c.H); }
+            foreach (var c in _ctxs) { try { c.RecvThread.Join(600); } catch { } }
+            foreach (var c in _ctxs)
+            {
+                DrainAndClose(c);
+            }
+            _ctxs.Clear();
+            Filter = filter;
+            string err;
+            if (StartHandles(out err))
+            {
+                ReopenCount++;
+                LastReopen = DateTime.Now;
+            }
+            else LastError = err;
+        }
+
+        void DrainAndClose(Ctx c)
+        {
+            while (true)
+            {
+                Pkt p = null;
+                lock (c.Lock)
+                {
+                    if (c.Q.Count > 0)
+                    {
+                        long key = c.Q.Keys.First();
+                        var q = c.Q[key];
+                        p = q.Dequeue();
+                        if (q.Count == 0) c.Q.Remove(key);
+                    }
+                }
+                if (p == null) break;
+                uint sl;
+                WinDivertNative.Send(c.H, p.Data, (uint)p.Data.Length, out sl, p.Addr);
+            }
+            WinDivertNative.Close(c.H);
         }
 
         void RecvLoop(Ctx ctx)
@@ -520,6 +617,7 @@ namespace MuMuNetSim
         {
             while (true)
             {
+                if (ctx.Closed) break;
                 Pkt p = null;
                 lock (ctx.Lock)
                 {
@@ -536,6 +634,7 @@ namespace MuMuNetSim
                 }
                 if (p == null)
                 {
+                    if (ctx.Closed) break;
                     if (Stopping && ctx.RecvDone) break;
                     Thread.Sleep(1);
                     continue;
@@ -561,27 +660,7 @@ namespace MuMuNetSim
             foreach (var c in _ctxs) WinDivertNative.Shutdown(c.H);
             foreach (var c in _ctxs) { try { c.RecvThread.Join(1500); } catch { } }
             // 把队列里剩下的按到期时间顺序立刻发出去，避免丢包
-            foreach (var c in _ctxs)
-            {
-                while (true)
-                {
-                    Pkt p = null;
-                    lock (c.Lock)
-                    {
-                        if (c.Q.Count > 0)
-                        {
-                            long key = c.Q.Keys.First();
-                            var q = c.Q[key];
-                            p = q.Dequeue();
-                            if (q.Count == 0) c.Q.Remove(key);
-                        }
-                    }
-                    if (p == null) break;
-                    uint sl;
-                    WinDivertNative.Send(c.H, p.Data, (uint)p.Data.Length, out sl, p.Addr);
-                }
-                WinDivertNative.Close(c.H);
-            }
+            foreach (var c in _ctxs) { c.Closed = true; DrainAndClose(c); }
             _ctxs.Clear();
         }
     }
@@ -810,6 +889,17 @@ namespace MuMuNetSim
                 var o = Proc.Run(Path.Combine(Environment.SystemDirectory, "netsh.exe"),
                     "advfirewall firewall show rule name=\"" + ruleName + "\"", 8000);
                 return o.Contains(ruleName);
+            }
+            catch { return false; }
+        }
+
+        // 回读设备内是否真的有我们的规则（指示灯/确认生效用）
+        public static bool HasTagRules(int idx)
+        {
+            try
+            {
+                var outp = Guest(idx, "iptables -S INPUT; iptables -S OUTPUT", 15000);
+                return outp.Contains(App.TAG);
             }
             catch { return false; }
         }
@@ -1653,14 +1743,18 @@ namespace MuMuNetSim
         readonly ConcurrentDictionary<int, string> _actual = new ConcurrentDictionary<int, string>();
         readonly Dictionary<int, DelayEngine> _engines = new Dictionary<int, DelayEngine>();
         readonly Dictionary<int, string> _engineFilter = new Dictionary<int, string>();
+        readonly ConcurrentDictionary<int, bool> _deviceOk = new ConcurrentDictionary<int, bool>();
         readonly Dictionary<int, DateTime> _engineRestartAt = new Dictionary<int, DateTime>();
         readonly object _engineLock = new object();
         volatile bool _pollBusy;
+        volatile List<InstanceInfo> _lastInsts;
+        readonly ConcurrentQueue<int> _applyQ = new ConcurrentQueue<int>();
+        readonly AutoResetEvent _applySignal = new AutoResetEvent(false);
         volatile bool _closing;
         bool _suppress;
         string _lastShape = "";
 
-        const int C_INDEX = 0, C_NAME = 1, C_AND = 2, C_STATE = 3, C_PRESET = 4, C_DELAY = 5, C_JITTER = 6, C_LIMIT = 7, C_UP = 8, C_DOWN = 9, C_ACTUAL = 10, C_OP = 11;
+        const int C_INDEX = 0, C_NAME = 1, C_AND = 2, C_STATE = 3, C_PRESET = 4, C_DELAY = 5, C_JITTER = 6, C_LIMIT = 7, C_UP = 8, C_DOWN = 9, C_ACTUAL = 10, C_LED = 11, C_OP = 12;
 
         public MainForm()
         {
@@ -1738,11 +1832,14 @@ namespace MuMuNetSim
             cLimit.HeaderText = "限速KB/s"; cLimit.Width = 64;
             var cUp = new DataGridViewCheckBoxColumn(); cUp.HeaderText = "上行"; cUp.Width = 44;
             var cDown = new DataGridViewCheckBoxColumn(); cDown.HeaderText = "下行"; cDown.Width = 44;
-            var cActual = Col("实际状态", 190);
+            var cActual = Col("实际状态", 176);
+            var cLed = Col("生效", 44);
+            cLed.DefaultCellStyle.Font = new Font("Segoe UI Symbol", 13f);
+            cLed.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
             var cOp = new DataGridViewButtonColumn();
             cOp.HeaderText = "操作"; cOp.Width = 74; cOp.ReadOnly = true; cOp.UseColumnTextForButtonValue = false;
 
-            grid.Columns.AddRange(new DataGridViewColumn[] { cIdx, cName, cAnd, cState, cPreset, cDelay, cJitter, cLimit, cUp, cDown, cActual, cOp });
+            grid.Columns.AddRange(new DataGridViewColumn[] { cIdx, cName, cAnd, cState, cPreset, cDelay, cJitter, cLimit, cUp, cDown, cActual, cLed, cOp });
             grid.CellValueChanged += Grid_CellValueChanged;
             grid.CurrentCellDirtyStateChanged += delegate(object s, EventArgs e)
             {
@@ -1911,7 +2008,7 @@ namespace MuMuNetSim
             tab2.Controls.Add(lblPHint);
 
             timer = new System.Windows.Forms.Timer();
-            timer.Interval = 2000;
+            timer.Interval = 1500;
             timer.Tick += delegate { PollOnce(false); };
 
             Load += delegate
@@ -1935,6 +2032,9 @@ namespace MuMuNetSim
                 Log("手机页控件(" + tab2.Controls.Count + ")：" + string.Join(" | ", phoneCtl.ToArray()) + "　下拉项：" + string.Join(",", PhonePresets));
                 if (!Environment.Is64BitOperatingSystem)
                     Log("⚠ 本机是 32 位 Windows：延迟功能（WinDivert x64）不可用；丢包/断网仍可用。");
+                var at = new Thread(ApplyLoop);
+                at.IsBackground = true;
+                at.Start();
                 SelfCheckAndRefresh(false);
                 timer.Start();
             };
@@ -1963,6 +2063,31 @@ namespace MuMuNetSim
             });
             th.IsBackground = true;
             th.Start();
+        }
+
+        // 立即套用：单元格一改就走这里，不再等下一轮轮询（原先是 2s 轮询才发现差异）
+        void EnqueueApply(int idx)
+        {
+            _applyQ.Enqueue(idx);
+            _applySignal.Set();
+        }
+
+        void ApplyLoop()
+        {
+            while (!_closing)
+            {
+                int idx;
+                if (!_applyQ.TryDequeue(out idx)) { try { _applySignal.WaitOne(300); } catch { } continue; }
+                try
+                {
+                    var list = _lastInsts;
+                    InstanceInfo inst = null;
+                    if (list != null) foreach (var i in list) if (i.Index == idx) { inst = i; break; }
+                    if (inst == null || !inst.Running || !inst.AndroidStarted) continue;
+                    ApplyOne(inst);
+                }
+                catch (Exception ex) { UiLog("立即套用失败：" + ex.Message); }
+            }
         }
 
         void OfferLocateMuMu()
@@ -2030,6 +2155,32 @@ namespace MuMuNetSim
                 if (!inst.Running) actual = "待启动（启动后自动套用）";
                 else if (!_actual.TryGetValue(inst.Index, out actual)) actual = "未套用";
                 row.Cells[C_ACTUAL].Value = actual;
+
+                // 圆形指示灯：灰=未干预 / 黄=已下发待确认 / 绿=已确认生效 / 红=异常
+                int idx0 = inst.Index;
+                bool hasDevice = GetPreset(idx0) != "normal";
+                bool hasDelay = (GetDelay(idx0) > 0 && (GetUp(idx0) || GetDown(idx0))) || GetLimit(idx0) > 0;
+                Color ledColor;
+                string ledTip;
+                var eng0 = GetEngine(idx0);
+                if (!inst.Running) { ledColor = Color.Silver; ledTip = "实例未运行"; }
+                else if (!hasDevice && !hasDelay) { ledColor = Color.Silver; ledTip = "未干预（正常）"; }
+                else if (!_applied.ContainsKey(idx0)) { ledColor = Color.Goldenrod; ledTip = "已预设，等待套用"; }
+                else if (actual.Contains("失败") || actual.Contains("错误")) { ledColor = Color.Firebrick; ledTip = actual; }
+                else
+                {
+                    bool devOk = true;
+                    if (hasDevice) { bool v; devOk = _deviceOk.TryGetValue(idx0, out v) && v; }
+                    if (!devOk) { ledColor = Color.Firebrick; ledTip = "设备侧 iptables 规则未确认存在"; }
+                    else if (!hasDelay) { ledColor = Color.LimeGreen; ledTip = "已确认生效（设备内规则在）"; }
+                    else if (eng0 == null) { ledColor = Color.Firebrick; ledTip = "延迟引擎未在运行"; }
+                    else if (eng0.Received == 0) { ledColor = Color.Goldenrod; ledTip = "延迟引擎已启用，尚未抓到该实例的流量（游戏新连接出现即生效）"; }
+                    else { ledColor = Color.LimeGreen; ledTip = "已确认生效：收包 " + eng0.Received + " / 重发 " + eng0.Sent + (eng0.ReopenCount > 0 ? "，端口跟踪刷新 " + eng0.ReopenCount + " 次" : ""); }
+                }
+                row.Cells[C_LED].Value = "●";
+                row.Cells[C_LED].Style.ForeColor = ledColor;
+                row.Cells[C_LED].ToolTipText = ledTip;
+
                 row.Cells[C_OP].Value = inst.Running ? "关闭实例" : "启动实例";
             }
         }
@@ -2113,7 +2264,8 @@ namespace MuMuNetSim
             else if (e.ColumnIndex == C_DOWN) { App.Downs[key] = Convert.ToBoolean(row.Cells[C_DOWN].Value ?? false); }
             else return;
             App.SaveIni();
-            PollOnce(false);
+            EnqueueApply(idx);   // 不等待 2s 轮询：立刻套用
+            PollOnce(false);     // 同时刷新界面状态
         }
 
         void Grid_CellContentClick(object sender, DataGridViewCellEventArgs e)
@@ -2147,9 +2299,15 @@ namespace MuMuNetSim
 
         void SyncAll(List<InstanceInfo> insts)
         {
-            foreach (var inst in insts)
+            _lastInsts = insts;
+            foreach (var inst in insts) { if (_closing) return; ApplyOne(inst); }
+        }
+
+        // 单个实例的套用逻辑：轮询调用（发现差异）与"立即套用"队列共用
+        void ApplyOne(InstanceInfo inst)
+        {
+            if (_closing) return;
             {
-                if (_closing) return;
                 int idx = inst.Index;
                 string preset = GetPreset(idx);
                 int ms = GetDelay(idx);
@@ -2162,7 +2320,7 @@ namespace MuMuNetSim
                 if (!inst.Running || !inst.AndroidStarted)
                 {
                     _applied.TryRemove(idx, out _dummy);
-                    continue;
+                    return;
                 }
 
                 string have;
@@ -2177,20 +2335,26 @@ namespace MuMuNetSim
                         SetActual(idx, "已恢复正常");
                         UiLog("实例 " + idx + " 已恢复正常");
                     }
-                    continue;
+                    return;
                 }
                 if (had && have == want)
                 {
-                    RefreshEngineIfPortsChanged(idx, ms, jitter, limit, up, down);
-                    ShowCounters(idx);
-                    continue;
+                    ShowCounters(idx);   // 端口跟踪由引擎自己 300ms 一轮，这里只刷新计数
+                    return;
                 }
 
                 var desc = new List<string>();
                 try
                 {
-                    if (preset != "normal") { Engine.ClearRules(idx); desc.Add(Engine.ApplyPreset(idx, preset, inst.AdbPort)); }
-                    else { Engine.ClearRules(idx); }
+                    if (preset != "normal")
+                    {
+                        Engine.ClearRules(idx);
+                        desc.Add(Engine.ApplyPreset(idx, preset, inst.AdbPort));
+                        bool okRules = Engine.HasTagRules(idx);      // 回读确认，指示灯才有意义
+                        _deviceOk[idx] = okRules;
+                        if (!okRules) desc.Add("（规则未确认）");
+                    }
+                    else { Engine.ClearRules(idx); _deviceOk.TryRemove(idx, out _dummyBool); }
                 }
                 catch (Exception ex) { desc.Add("预设失败：" + ex.Message); }
 
@@ -2216,6 +2380,7 @@ namespace MuMuNetSim
             }
         }
         string _dummy;
+        bool _dummyBool;
         readonly Dictionary<int, string> _desc = new Dictionary<int, string>();
 
         // 每轮刷新一下延迟引擎的计数，用户能看出“引擎确实在抓包”
@@ -2245,6 +2410,7 @@ namespace MuMuNetSim
             }
             var eng = new DelayEngine();
             eng.Instance = idx; eng.Ms = ms; eng.JitterMs = jitter; eng.LimitKBps = limit; eng.Up = up; eng.Down = down;
+            eng.AutoRefresh = true;   // 新连接 300ms 内并入过滤器
             if (!eng.Start(filter, out err))
             {
                 if (err.Contains("拒绝访问") || err.Contains("Access is denied") || err.Contains("5"))
@@ -2276,20 +2442,9 @@ namespace MuMuNetSim
 
         bool EngineRunning(int idx) { lock (_engineLock) { return _engines.ContainsKey(idx); } }
 
-        void RefreshEngineIfPortsChanged(int idx, int ms, int jitter, int limit, bool up, bool down)
+        DelayEngine GetEngine(int idx)
         {
-            if (!EngineRunning(idx)) return;
-            DateTime last;
-            lock (_engineLock) { if (!_engineRestartAt.TryGetValue(idx, out last)) last = DateTime.MinValue; }
-            if ((DateTime.Now - last).TotalSeconds < 4) return;
-            int cnt;
-            var filter = Engine.BuildPortFilter(idx, out cnt);
-            if (filter == null) return;
-            string old;
-            lock (_engineLock) { _engineFilter.TryGetValue(idx, out old); }
-            if (filter == old) return;
-            string err;
-            if (StartEngine(idx, ms, jitter, limit, up, down, out err)) UiLog("实例 " + idx + " 出现新端口，延迟引擎已刷新（覆盖 " + cnt + " 个端口）");
+            lock (_engineLock) { DelayEngine e; _engines.TryGetValue(idx, out e); return e; }
         }
 
         void SetActual(int idx, string text)
