@@ -1,4 +1,4 @@
-// MuMuNetSim - MuMu 模拟器弱网 / 断网模拟器（单文件 WinForms）
+﻿// MuMuNetSim - MuMu 模拟器弱网 / 断网模拟器（单文件 WinForms）
 // 编译：powershell -File build.ps1   （或 csc /target:winexe /codepage:65001 ...）
 using System;
 using System.Collections.Concurrent;
@@ -21,9 +21,9 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("MuMuNetSim")]
 [assembly: System.Reflection.AssemblyProduct("MuMu 弱网 / 断网模拟器")]
 [assembly: System.Reflection.AssemblyDescription("MuMu 模拟器实例 / 局域网手机的弱网、断网、延迟模拟")]
-[assembly: System.Reflection.AssemblyVersion("1.7.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.7.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("v1.7")]
+[assembly: System.Reflection.AssemblyVersion("1.8.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.8.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("v1.8")]
 
 namespace MuMuNetSim
 {
@@ -35,6 +35,8 @@ namespace MuMuNetSim
         public bool Running;
         public bool AndroidStarted;
         public int AdbPort = 5555;
+        public int VmmPid;      // MuMuVMMHeadless：资源监视器「网络」里看到的就是它
+        public int PlayerPid;   // MuMuNxDevice：模拟器窗口进程
 
         public override string ToString()
         {
@@ -45,7 +47,7 @@ namespace MuMuNetSim
     public static class App
     {
         public const string TAG = "mumu-net";
-        public const string TITLE = "MuMu 弱网 / 断网模拟器  v1.7";
+        public const string TITLE = "MuMu 弱网 / 断网模拟器  v1.8";
 
         public static string BaseDir = Path.GetDirectoryName(Application.ExecutablePath);
         public static string IniPath = Path.Combine(BaseDir, "MuMuNetSim.ini");
@@ -766,6 +768,8 @@ namespace MuMuNetSim
                 var av = Regex.Match(body, "\"android_version\"\\s*:\\s*\"([^\"]*)\"");
                 inst.AndroidVersion = av.Success ? av.Groups[1].Value : "";
                 var ap = Regex.Match(body, "\"adb_port\"\\s*:\\s*(\\d+)");
+                var pp = Regex.Match(body, "\"pid\"\\s*:\\s*(\\d+)");
+                if (pp.Success) inst.PlayerPid = int.Parse(pp.Groups[1].Value);
                 inst.AdbPort = ap.Success ? int.Parse(ap.Groups[1].Value) : 5555;
                 list.Add(inst);
             }
@@ -860,9 +864,17 @@ namespace MuMuNetSim
             {
                 var insts = ListInstances();
                 var running = insts.Where(i => i.Running).ToList();
-                L.Add("MuMu 实例：共 " + insts.Count + " 个，运行中 " + running.Count + " 个"
-                    + (running.Count > 0 ? "（" + string.Join("、", running.Select(i => i.Index + "·" + i.Name).ToArray()) + "）" : ""));
                 var vmms = ListVmms();
+                var vmmMap = new Dictionary<int, int>();
+                foreach (var v in vmms) vmmMap[v.Instance] = v.Pid;
+                L.Add("MuMu 实例：共 " + insts.Count + " 个，运行中 " + running.Count + " 个");
+                foreach (var i in running)
+                {
+                    int vp;
+                    vmmMap.TryGetValue(i.Index, out vp);
+                    L.Add("  实例 " + i.Index + "·" + i.Name + "　VMM(MuMuVMMHeadless) pid=" + vp + "　窗口(MuMuNxDevice) pid=" + i.PlayerPid
+                        + "　（资源监视器 → 网络 里按 VMM 的 pid 找就是它的流量）");
+                }
                 L.Add("VMM 进程：" + (vmms.Count == 0 ? "无（实例没起来时属正常）" : string.Join("、", vmms.Select(v => "实例" + v.Instance + " pid=" + v.Pid).ToArray())));
             }
             catch (Exception ex) { L.Add("实例枚举失败：" + ex.Message); }
@@ -1051,6 +1063,8 @@ namespace MuMuNetSim
         public bool Root;
         public bool NeedSu;        // true: 用 su -c 提权；false: adb shell 本身就是 root
         public int AdbPort = 5555;
+        public int VmmPid;      // MuMuVMMHeadless：资源监视器「网络」里看到的就是它
+        public int PlayerPid;   // MuMuNxDevice：模拟器窗口进程
         public string Applied = "";
     }
 
@@ -1762,19 +1776,19 @@ namespace MuMuNetSim
         bool _suppress;
         string _lastShape = "";
 
-        const int C_INDEX = 0, C_NAME = 1, C_AND = 2, C_STATE = 3, C_PRESET = 4, C_DELAY = 5, C_JITTER = 6, C_LIMIT = 7, C_UP = 8, C_DOWN = 9, C_ACTUAL = 10, C_LED = 11, C_OP = 12;
+        const int C_INDEX = 0, C_NAME = 1, C_AND = 2, C_STATE = 3, C_PID = 4, C_PRESET = 5, C_DELAY = 6, C_JITTER = 7, C_LIMIT = 8, C_UP = 9, C_DOWN = 10, C_ACTUAL = 11, C_LED = 12, C_OP = 13;
 
         public MainForm()
         {
             Text = App.TITLE;
-            ClientSize = new Size(880, 620);
-            MinimumSize = new Size(880, 520);
+            ClientSize = new Size(1040, 640);
+            MinimumSize = new Size(1040, 560);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Microsoft YaHei UI", 9f);
             try { var cp = App.FindClumsy(); if (cp != null) Icon = Icon.ExtractAssociatedIcon(cp); } catch { }
 
             var tabs = new TabControl();
-            tabs.SetBounds(6, 6, 868, 446);
+            tabs.SetBounds(6, 6, 1028, 466);
             tabs.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             var tab1 = new TabPage("MuMu 实例");
             var tab2 = new TabPage("手机 / 局域网设备");
@@ -1826,10 +1840,11 @@ namespace MuMuNetSim
             grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None;
             grid.RowTemplate.Height = 26;
 
-            var cIdx = Col("实例", 46); var cName = Col("名称", 130); var cAnd = Col("Android", 62);
-            var cState = Col("状态", 66);
+            var cIdx = Col("实例", 46); var cName = Col("名称", 116); var cAnd = Col("Android", 56);
+            var cState = Col("状态", 58);
+            var cPid = Col("PID(VMM/窗口)", 100);
             var cPreset = new DataGridViewComboBoxColumn();
-            cPreset.HeaderText = "预设环境"; cPreset.Width = 108; cPreset.FlatStyle = FlatStyle.Flat;
+            cPreset.HeaderText = "预设环境"; cPreset.Width = 100; cPreset.FlatStyle = FlatStyle.Flat;
             cPreset.DisplayStyle = DataGridViewComboBoxDisplayStyle.ComboBox;
             cPreset.Items.AddRange(Presets.Names);
             var cDelay = new DataGridViewTextBoxColumn();
@@ -1840,14 +1855,14 @@ namespace MuMuNetSim
             cLimit.HeaderText = "限速KB/s"; cLimit.Width = 64;
             var cUp = new DataGridViewCheckBoxColumn(); cUp.HeaderText = "上行"; cUp.Width = 44;
             var cDown = new DataGridViewCheckBoxColumn(); cDown.HeaderText = "下行"; cDown.Width = 44;
-            var cActual = Col("实际状态", 176);
+            var cActual = Col("实际状态", 150);
             var cLed = Col("生效", 44);
             cLed.DefaultCellStyle.Font = new Font("Segoe UI Symbol", 13f);
             cLed.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
             var cOp = new DataGridViewButtonColumn();
             cOp.HeaderText = "操作"; cOp.Width = 74; cOp.ReadOnly = true; cOp.UseColumnTextForButtonValue = false;
 
-            grid.Columns.AddRange(new DataGridViewColumn[] { cIdx, cName, cAnd, cState, cPreset, cDelay, cJitter, cLimit, cUp, cDown, cActual, cLed, cOp });
+            grid.Columns.AddRange(new DataGridViewColumn[] { cIdx, cName, cAnd, cState, cPid, cPreset, cDelay, cJitter, cLimit, cUp, cDown, cActual, cLed, cOp });
             grid.CellValueChanged += Grid_CellValueChanged;
             grid.CurrentCellDirtyStateChanged += delegate(object s, EventArgs e)
             {
@@ -1879,14 +1894,14 @@ namespace MuMuNetSim
                 Controls.Remove(c);
                 tab1.Controls.Add(c);
             }
-            lblTop.SetBounds(8, 6, 830, 20);
+            lblTop.SetBounds(8, 6, 990, 20);
             btnRefresh.SetBounds(8, 30, 92, 26);
             btnAllNormal.SetBounds(106, 30, 110, 26);
-            chkClumsy.SetBounds(226, 33, 520, 22);
-            lblStatus.SetBounds(742, 33, 110, 22);
-            grid.SetBounds(8, 62, 844, 344);
-            lblLog.SetBounds(14, 458, 60, 20);
-            txtLog.SetBounds(14, 478, 852, 124);
+            chkClumsy.SetBounds(226, 33, 640, 22);
+            lblStatus.SetBounds(904, 33, 110, 22);
+            grid.SetBounds(8, 62, 1008, 360);
+            lblLog.SetBounds(14, 478, 60, 20);
+            txtLog.SetBounds(14, 498, 1012, 126);
 
             // ---- 手机 / 局域网设备页 ----
             var lblP1 = new Label();
@@ -1996,7 +2011,7 @@ namespace MuMuNetSim
             tab2.Controls.Add(btnPhoneNormal);
 
             var lblPHint = new Label();
-            lblPHint.SetBounds(12, 176, 830, 228);
+            lblPHint.SetBounds(12, 176, 990, 228);
             lblPHint.ForeColor = Color.DimGray;
             lblPHint.Text =
                 "手机侧两种干预方式（可叠加）：\r\n" +
@@ -2131,7 +2146,19 @@ namespace MuMuNetSim
             var th = new Thread(delegate()
             {
                 List<InstanceInfo> insts = null;
-                try { insts = Engine.ListInstances(); } catch (Exception ex) { UiLog("读取实例失败：" + ex.Message); }
+                try
+                {
+                    insts = Engine.ListInstances();
+                    try
+                    {
+                        var vmms = Engine.ListVmms();
+                        foreach (var v in vmms)
+                            foreach (var i in insts)
+                                if (i.Index == v.Instance) i.VmmPid = v.Pid;
+                    }
+                    catch { }
+                }
+                catch (Exception ex) { UiLog("读取实例失败：" + ex.Message); }
                 if (insts != null)
                 {
                     var l = insts;
@@ -2159,6 +2186,17 @@ namespace MuMuNetSim
                 row.Cells[C_AND].Value = inst.AndroidVersion;
                 row.Cells[C_STATE].Value = inst.Running ? (inst.AndroidStarted ? "运行中" : "启动中") : "已停止";
                 row.Cells[C_STATE].Style.ForeColor = _applied.ContainsKey(inst.Index) ? Color.DarkOrange : (inst.Running ? Color.Green : Color.Gray);
+                if (inst.Running)
+                {
+                    row.Cells[C_PID].Value = (inst.VmmPid > 0 ? inst.VmmPid.ToString() : "-") + "/" + (inst.PlayerPid > 0 ? inst.PlayerPid.ToString() : "-");
+                    row.Cells[C_PID].ToolTipText = "VMM(MuMuVMMHeadless) PID = " + inst.VmmPid + "　窗口(MuMuNxDevice) PID = " + inst.PlayerPid
+                        + "\r\n资源监视器 → 网络 里按 PID " + inst.VmmPid + " 找，就是这个实例的真实网络流量（延迟引擎也是按它的端口在过滤）。";
+                }
+                else
+                {
+                    row.Cells[C_PID].Value = "-";
+                    row.Cells[C_PID].ToolTipText = "实例未运行";
+                }
                 string actual;
                 string descBase;
                 if (!inst.Running) actual = "待启动（启动后自动套用）";
@@ -2213,6 +2251,7 @@ namespace MuMuNetSim
                     row.Cells[C_INDEX].Value = inst.Index;
                     row.Cells[C_NAME].Value = inst.Name;
                     row.Cells[C_AND].Value = inst.AndroidVersion;
+                    row.Cells[C_PID].Value = "-";
                     row.Cells[C_STATE].Value = inst.Running ? "运行中" : "已停止";
                     row.Cells[C_PRESET].Value = Presets.Names[Presets.IndexOfKey(GetPreset(inst.Index))];
                     row.Cells[C_DELAY].Value = GetDelay(inst.Index).ToString();
