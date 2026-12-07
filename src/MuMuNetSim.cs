@@ -1,4 +1,4 @@
-﻿// MuMuNetSim - MuMu 模拟器弱网 / 断网模拟器（单文件 WinForms）
+// MuMuNetSim - MuMu 模拟器弱网 / 断网模拟器（单文件 WinForms）
 // 编译：powershell -File build.ps1   （或 csc /target:winexe /codepage:65001 ...）
 using System;
 using System.Collections.Concurrent;
@@ -21,9 +21,9 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("MuMuNetSim")]
 [assembly: System.Reflection.AssemblyProduct("MuMu 弱网 / 断网模拟器")]
 [assembly: System.Reflection.AssemblyDescription("MuMu 模拟器实例 / 局域网手机的弱网、断网、延迟模拟")]
-[assembly: System.Reflection.AssemblyVersion("1.6.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.6.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("v1.6")]
+[assembly: System.Reflection.AssemblyVersion("1.7.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.7.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("v1.7")]
 
 namespace MuMuNetSim
 {
@@ -45,7 +45,7 @@ namespace MuMuNetSim
     public static class App
     {
         public const string TAG = "mumu-net";
-        public const string TITLE = "MuMu 弱网 / 断网模拟器  v1.6";
+        public const string TITLE = "MuMu 弱网 / 断网模拟器  v1.7";
 
         public static string BaseDir = Path.GetDirectoryName(Application.ExecutablePath);
         public static string IniPath = Path.Combine(BaseDir, "MuMuNetSim.ini");
@@ -907,6 +907,9 @@ namespace MuMuNetSim
         public static int ClearRules(int idx)
         {
             int removed = 0;
+            // 先探一次：没有 mumu-net 规则就直接返回，省掉最多 12 次 adb 往返
+            var probe = Guest(idx, "iptables -S INPUT; iptables -S OUTPUT", 15000);
+            if (!probe.Contains(App.TAG)) return 0;
             foreach (var chain in new[] { "INPUT", "OUTPUT" })
             {
                 for (int pass = 0; pass < 6; pass++)
@@ -1744,6 +1747,11 @@ namespace MuMuNetSim
         readonly Dictionary<int, DelayEngine> _engines = new Dictionary<int, DelayEngine>();
         readonly Dictionary<int, string> _engineFilter = new Dictionary<int, string>();
         readonly ConcurrentDictionary<int, bool> _deviceOk = new ConcurrentDictionary<int, bool>();
+        // 生效耗时量化：下发耗时（改完 -> 指令落地）与实际接管耗时（引擎起 -> 抓到该实例第一个包）
+        readonly ConcurrentDictionary<int, long> _applyMs = new ConcurrentDictionary<int, long>();
+        readonly ConcurrentDictionary<int, long> _takeoverMs = new ConcurrentDictionary<int, long>();
+        readonly ConcurrentDictionary<int, long> _engineStartMs = new ConcurrentDictionary<int, long>();
+        static readonly Stopwatch Clock = Stopwatch.StartNew();
         readonly Dictionary<int, DateTime> _engineRestartAt = new Dictionary<int, DateTime>();
         readonly object _engineLock = new object();
         volatile bool _pollBusy;
@@ -2152,7 +2160,9 @@ namespace MuMuNetSim
                 row.Cells[C_STATE].Value = inst.Running ? (inst.AndroidStarted ? "运行中" : "启动中") : "已停止";
                 row.Cells[C_STATE].Style.ForeColor = _applied.ContainsKey(inst.Index) ? Color.DarkOrange : (inst.Running ? Color.Green : Color.Gray);
                 string actual;
+                string descBase;
                 if (!inst.Running) actual = "待启动（启动后自动套用）";
+                else if (_desc.TryGetValue(inst.Index, out descBase)) actual = ComposeActual(inst.Index, descBase);
                 else if (!_actual.TryGetValue(inst.Index, out actual)) actual = "未套用";
                 row.Cells[C_ACTUAL].Value = actual;
 
@@ -2175,7 +2185,11 @@ namespace MuMuNetSim
                     else if (!hasDelay) { ledColor = Color.LimeGreen; ledTip = "已确认生效（设备内规则在）"; }
                     else if (eng0 == null) { ledColor = Color.Firebrick; ledTip = "延迟引擎未在运行"; }
                     else if (eng0.Received == 0) { ledColor = Color.Goldenrod; ledTip = "延迟引擎已启用，尚未抓到该实例的流量（游戏新连接出现即生效）"; }
-                    else { ledColor = Color.LimeGreen; ledTip = "已确认生效：收包 " + eng0.Received + " / 重发 " + eng0.Sent + (eng0.ReopenCount > 0 ? "，端口跟踪刷新 " + eng0.ReopenCount + " 次" : ""); }
+                    else
+                    {
+                        ledColor = Color.LimeGreen;
+                        ledTip = ComposeActual(idx0, "已确认生效") ;
+                    }
                 }
                 row.Cells[C_LED].Value = "●";
                 row.Cells[C_LED].Style.ForeColor = ledColor;
@@ -2304,11 +2318,20 @@ namespace MuMuNetSim
         }
 
         // 单个实例的套用逻辑：轮询调用（发现差异）与"立即套用"队列共用
+        readonly ConcurrentDictionary<int, object> _applyLocks = new ConcurrentDictionary<int, object>();
+
         void ApplyOne(InstanceInfo inst)
+        {
+            var gate = _applyLocks.GetOrAdd(inst.Index, delegate { return new object(); });
+            lock (gate) { ApplyOneLocked(inst); }
+        }
+
+        void ApplyOneLocked(InstanceInfo inst)
         {
             if (_closing) return;
             {
                 int idx = inst.Index;
+                long applyT0 = Clock.ElapsedMilliseconds;   // 下发计时开始
                 string preset = GetPreset(idx);
                 int ms = GetDelay(idx);
                 int jitter = GetJitter(idx);
@@ -2332,6 +2355,7 @@ namespace MuMuNetSim
                         try { Engine.ClearRules(idx); } catch { }
                         StopEngine(idx);
                         _applied.TryRemove(idx, out have);
+                        _desc.Remove(idx); _applyMs.TryRemove(idx, out _applyDrop); _takeoverMs.TryRemove(idx, out _applyDrop); _engineStartMs.TryRemove(idx, out _applyDrop);
                         SetActual(idx, "已恢复正常");
                         UiLog("实例 " + idx + " 已恢复正常");
                     }
@@ -2374,13 +2398,16 @@ namespace MuMuNetSim
                 else StopEngine(idx);
 
                 _applied[idx] = want;
+                long applyCost = Clock.ElapsedMilliseconds - applyT0;
+                _applyMs[idx] = applyCost;
                 _desc[idx] = "已套用：" + string.Join(" + ", desc.ToArray());
-                SetActual(idx, _desc[idx]);
-                UiLog("实例 " + idx + "（" + inst.Name + "）已套用：" + string.Join(" + ", desc.ToArray()));
+                SetActual(idx, ComposeActual(idx, _desc[idx]));
+                UiLog("实例 " + idx + "（" + inst.Name + "）已套用：" + string.Join(" + ", desc.ToArray()) + "　下发耗时 " + applyCost + "ms" + (_deviceOk.ContainsKey(idx) ? "，规则回读" + (_deviceOk[idx] ? "确认" : "未确认") : ""));
             }
         }
         string _dummy;
         bool _dummyBool;
+        long _applyDrop;
         readonly Dictionary<int, string> _desc = new Dictionary<int, string>();
 
         // 每轮刷新一下延迟引擎的计数，用户能看出“引擎确实在抓包”
@@ -2391,7 +2418,33 @@ namespace MuMuNetSim
             if (e == null) return;
             string baseText;
             if (!_desc.TryGetValue(idx, out baseText)) baseText = "已套用";
-            SetActual(idx, baseText + " · 收包 " + e.Received + "/重发 " + e.Sent);
+            SetActual(idx, ComposeActual(idx, baseText));
+        }
+
+        // 在基础描述后拼上「收包/重发 + 下发耗时 + 接管耗时」，供实际状态与指示灯共用
+        string ComposeActual(int idx, string baseText)
+        {
+            var sb = new StringBuilder(baseText);
+            DelayEngine e = GetEngine(idx);
+            if (e != null)
+            {
+                sb.Append(" · 收包 ").Append(e.Received).Append("/重发 ").Append(e.Sent);
+                // 第一次抓到包的时刻 = 真正接管
+                if (e.Received > 0 && !_takeoverMs.ContainsKey(idx))
+                {
+                    long st;
+                    if (_engineStartMs.TryGetValue(idx, out st))
+                    {
+                        _takeoverMs[idx] = Clock.ElapsedMilliseconds - st;
+                        App.Log("实例 " + idx + " 延迟引擎实际接管：起引擎后 " + (_takeoverMs[idx] / 1000.0).ToString("0.0") + "s 抓到该实例第一个包");
+                    }
+                }
+                if (e.ReopenCount > 0) sb.Append(" · 端口跟踪 ").Append(e.ReopenCount).Append(" 次");
+            }
+            long v;
+            if (_applyMs.TryGetValue(idx, out v)) sb.Append(" · 下发 ").Append(v).Append("ms");
+            if (_takeoverMs.TryGetValue(idx, out v)) sb.Append(" · 接管 ").Append((v / 1000.0).ToString("0.0")).Append("s");
+            return sb.ToString();
         }
 
         static string DirText(bool up, bool down) { return up && down ? "上下行" : (up ? "仅上行" : "仅下行"); }
@@ -2411,6 +2464,8 @@ namespace MuMuNetSim
             var eng = new DelayEngine();
             eng.Instance = idx; eng.Ms = ms; eng.JitterMs = jitter; eng.LimitKBps = limit; eng.Up = up; eng.Down = down;
             eng.AutoRefresh = true;   // 新连接 300ms 内并入过滤器
+            _engineStartMs[idx] = Clock.ElapsedMilliseconds;
+            _takeoverMs.TryRemove(idx, out _applyDrop);
             if (!eng.Start(filter, out err))
             {
                 if (err.Contains("拒绝访问") || err.Contains("Access is denied") || err.Contains("5"))
